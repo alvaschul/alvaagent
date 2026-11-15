@@ -858,16 +858,143 @@ def _home_task_lines(rt):
     return ["Notes status unavailable · /notes status"]
 
 
+def _home_tone(first_line):
+    """Status-dot color for the first task line (skin ok/err, else amber)."""
+    if first_line.startswith("Ready"):
+        return CUR_SKIN["ok"]
+    if "unknown" in first_line or "unavailable" in first_line:
+        return CUR_SKIN["err"]
+    return C.YELLOW
+
+
+# 3x5 pixel font for the wordmark - only the letters ALVAAGENT needs.
+_PIXEL_FONT = {
+    "A": (" █ ", "█ █", "███", "█ █", "█ █"),
+    "L": ("█  ", "█  ", "█  ", "█  ", "███"),
+    "V": ("█ █", "█ █", "█ █", "█ █", " █ "),
+    "G": ("███", "█  ", "█ █", "█ █", "███"),
+    "E": ("███", "█  ", "██ ", "█  ", "███"),
+    "N": ("█ █", "███", "███", "█ █", "█ █"),
+    "T": ("███", " █ ", " █ ", " █ ", " █ "),
+}
+
+# The wordmark gray is fixed (like the Hermes palette): a harness logo
+# reads as neutral gray against the theme, not as another accent surface.
+_LOGO_FG = C.FG % 245
+
+
+def _logo_rows(width):
+    """ALVAAGENT as chunky pixel letters, OpenCode-style: gray, and as
+    large as the terminal allows - double-width pixels on wide screens,
+    single-width at phone widths, none when it cannot fit. Returns
+    (plain, styled) pairs so callers can center on visible length."""
+    name = "ALVAAGENT"
+    if width >= len(name) * 7 - 1 + 4:
+        rows = []
+        for r in range(5):
+            plain = " ".join(
+                "".join("██" if px == "█" else "  " for px in _PIXEL_FONT[ch][r])
+                for ch in name)
+            rows.append((plain, col(_LOGO_FG, plain)))
+        return rows
+    if width >= len(name) * 4 - 1 + 2:
+        rows = []
+        for r in range(5):
+            plain = " ".join(_PIXEL_FONT[ch][r] for ch in name)
+            rows.append((plain, col(_LOGO_FG, plain)))
+        return rows
+    return []
+
+
+def _center(plain, styled, width):
+    """Center one line: left margin computed on visible length."""
+    return " " * max((width - len(plain)) // 2, 0) + styled
+
+
+def _bar_row(width, left_segments, right_segments):
+    """A full-bleed filled bar (dark background): segments left, segments
+    right, the gap filled. Segments are (ansi_code, text) pairs sharing
+    one background, concatenated manually so no inner reset kills it."""
+    left_plain = "".join(t for _c, t in left_segments)
+    right_plain = "".join(t for _c, t in right_segments)
+    gap = " " * max(width - len(left_plain) - len(right_plain), 1)
+    if not COLOR:
+        return left_plain + gap + right_plain
+    body = "".join(c + t for c, t in left_segments)
+    body += gap
+    body += "".join(c + t for c, t in right_segments)
+    return (C.BG % 238) + body + C.RESET
+
+
 def banner(rt):
-    """Render a compact task-first home that fits a 40-column phone terminal."""
-    lines = [
-        "ALVAAGENT",
-    ] + _home_task_lines(rt) + [
-        "Choose /notes or /chat",
-        "/notes  Summarize selected notes",
-        "/chat   Open a conversation",
-        "/help   More commands",
-    ]
+    """Render the task-first home in the OpenCode composition: a centered
+    gray pixel wordmark, the task status under it, a centered command
+    block, a hint row (hint left, provider/model right) and a filled
+    bottom bar (version + directory left, HOME mode right). Short
+    terminals (phone keyboard open) drop the logo and the extra air.
+
+    The copy itself is unchanged and every content line stays one unbroken
+    text span, so the pinned plain-text lines remain contiguous with
+    color off or stripped.
+    """
+    skin = CUR_SKIN
+    width = _term_width()
+    try:
+        tall = shutil.get_terminal_size((80, 24)).lines >= 22
+    except Exception:
+        tall = True
+    bar = min(width, 76)
+    bar_margin = " " * ((width - bar) // 2)
+    try:
+        model = active_cfg(rt).get("model")
+    except Exception:
+        model = None
+    cwd = os.getcwd()
+    home_dir = os.path.expanduser("~")
+    if cwd.startswith(home_dir):
+        cwd = "~" + cwd[len(home_dir):]
+
+    lines = []
+    if tall:
+        logo = _logo_rows(width)
+        if logo:
+            lines.append("")
+            lines += [_center(p, s, width) for p, s in logo]
+    caption = "ALVAAGENT  v" + ALVA_VERSION
+    lines.append(_center(caption,
+                         col(C.BOLD + _LOGO_FG, "ALVAAGENT")
+                         + col(skin["dim"], "  v" + ALVA_VERSION),
+                         width))
+    task = _home_task_lines(rt)
+    if task:
+        if tall:
+            lines.append("")
+        first = "● " + task[0]
+        lines.append(_center(first,
+                             col(_home_tone(task[0]), "●") + " " + task[0],
+                             width))
+        lines += [_center(ln, col(skin["dim"], ln), width) for ln in task[1:]]
+    lines.append("")
+    lines.append(_center("Choose /notes or /chat",
+                         col(skin["dim"], "Choose /notes or /chat"), width))
+    menu = ("/notes  Summarize selected notes",
+            "/chat   Open a conversation",
+            "/help   More commands")
+    menu_margin = " " * max((width - max(len(m) for m in menu)) // 2, 0)
+    lines += [menu_margin + col(C.BOLD, entry) for entry in menu]
+    lines.append("")
+    hint = "type a command"
+    who = "%s · %s" % (rt.cfg.get("active", "local"), model) if model else ""
+    if who and len(hint) + 1 + len(who) <= bar:
+        lines.append(bar_margin + col(skin["dim"], hint)
+                     + " " * (bar - len(hint) - len(who))
+                     + col(skin["dim"], who))
+    else:
+        lines.append(bar_margin + col(skin["dim"], hint))
+    lines.append(bar_margin + _bar_row(
+        bar,
+        [(skin["dim"], " v" + ALVA_VERSION + " · " + cwd)],
+        [(C.BOLD + skin["accent"], "HOME ")]))
     # Explicitly disable Rich markup: legitimate text such as [paused] must
     # remain literal, and the no-Rich shim prints the same plain text.
     _CON.print("\n".join(lines), markup=False, highlight=False, soft_wrap=True)
