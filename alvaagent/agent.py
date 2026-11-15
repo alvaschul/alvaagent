@@ -8,9 +8,33 @@ from alvaagent.tools import dispatch_tool, visible
 from alvaagent.trace import trace
 
 # ---------------- agent loop ----------------
-MAX_STEPS = 25
-_TURN_TIMEOUT = 180
+MAX_STEPS = 40
+_TURN_TIMEOUT = 600
 _MAX_CONSEC_TOOL_FAILURES = 4
+_MAX_AUTO_CONTINUE = 2
+
+_CONTINUE_NOTE = ("Continue the task now: carry out the next step you described, "
+                  "using tools as needed. Do not stop at a plan or a progress "
+                  "report - only give a final answer once the task is fully done.")
+
+_PROMISSORY_RE = re.compile(
+    r"(i'?ll|i will|i'?m going to|i am going to|let me(?! know)|"
+    r"saya akan|akan saya)", re.IGNORECASE)
+
+
+def _looks_unfinished(text):
+    """True when a no-tool reply reads as an announcement of work rather
+    than a finished answer: it trails off on a colon/ellipsis, or its last
+    sentence promises a next action ("I'll check...", "Let me look...").
+    The loops auto-continue on this (bounded by _MAX_AUTO_CONTINUE) instead
+    of ending the turn and making the user nudge the agent."""
+    t = (text or "").strip()
+    if not t:
+        return False
+    if t.endswith(":") or t.endswith("...") or t.endswith("…"):
+        return True
+    tail = re.split(r"(?<=[.!?])\s+", t)[-1]
+    return bool(_PROMISSORY_RE.search(tail))
 
 
 
@@ -84,6 +108,8 @@ def run_agent(rt, history_json):
         messages.append(dict(m))
 
     consec_failures = 0
+    tools_ran = 0
+    continues = 0
     _t0 = time.monotonic()
     trace(rt, {"event": "turn_start", "steps": 0})
     for step in range(MAX_STEPS):
@@ -103,6 +129,13 @@ def run_agent(rt, history_json):
 
         tool_calls = msg.get("tool_calls") or []
         if not tool_calls:
+            if continues < _MAX_AUTO_CONTINUE and (
+                    _looks_unfinished(msg.get("content"))
+                    or (tools_ran > 0 and not (msg.get("content") or "").strip())):
+                continues += 1
+                messages.append({"role": "user", "content": _CONTINUE_NOTE})
+                trace(rt, {"event": "auto_continue", "count": continues, "steps": step + 1})
+                continue
             trace(rt, {"event": "turn_end", "reason": "answer", "steps": step + 1})
             return json.dumps({"content": msg.get("content") or "", "history": messages, "cancelled": False})
 
@@ -122,6 +155,7 @@ def run_agent(rt, history_json):
             _report_tool(rt, tool_id, name, args, None, "running")
             trace(rt, {"event": "tool", "name": name, "args": args})
             result = dispatch_tool(rt, name, args)
+            tools_ran += 1
             status = "done" if (isinstance(result, dict) and "error" not in result) else "error"
             if status == "error":
                 consec_failures += 1
@@ -248,6 +282,8 @@ def run_agent_stream(rt, history):
         messages.append(dict(m))
 
     consec_failures = 0
+    tools_ran = 0
+    continues = 0
     _t0 = time.monotonic()
     trace(rt, {"event": "turn_start", "steps": 0})
     for step in range(MAX_STEPS):
@@ -306,6 +342,7 @@ def run_agent_stream(rt, history):
                 yield "tool_start", {"name": name, "args": args}
                 trace(rt, {"event": "tool", "name": name, "args": args})
                 result = dispatch_tool(rt, name, args)
+                tools_ran += 1
                 status = "done" if (isinstance(result, dict) and "error" not in result) else "error"
                 if status == "error":
                     consec_failures += 1
@@ -324,6 +361,7 @@ def run_agent_stream(rt, history):
                 yield "tool_start", {"name": name, "args": args}
                 trace(rt, {"event": "tool", "name": name, "args": args})
                 result = dispatch_tool(rt, name, args)
+                tools_ran += 1
                 status = "done" if (isinstance(result, dict) and "error" not in result) else "error"
                 if status == "error":
                     consec_failures += 1
@@ -334,6 +372,14 @@ def run_agent_stream(rt, history):
                 messages.append({"role": "tool", "tool_call_id": "xml_%d" % i, "content": json.dumps(result)})
         else:
             messages.append(msg)
+            if continues < _MAX_AUTO_CONTINUE and (
+                    _looks_unfinished(msg["content"])
+                    or (tools_ran > 0 and not msg["content"].strip())):
+                continues += 1
+                messages.append({"role": "user", "content": _CONTINUE_NOTE})
+                trace(rt, {"event": "auto_continue", "count": continues, "steps": step + 1})
+                yield "notice", "(continuing - the task isn't finished yet)"
+                continue
             trace(rt, {"event": "turn_end", "reason": "answer", "steps": step + 1})
             yield "done", {"content": msg["content"], "history": messages, "cancelled": False}
             return

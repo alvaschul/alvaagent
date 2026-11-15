@@ -54,6 +54,7 @@ import alvaagent.tools as tools_mod
 import alvaagent.tui as tui_mod
 import alvaagent.util as util_mod
 import alvaagent.notes_summary as notes_mod
+import alvaagent.fullscreen as fs_mod
 
 repl_mod = sys.modules["alvaagent.repl"]
 
@@ -1785,6 +1786,41 @@ def test_markdown_ansi():
         tui_mod.COLOR = _old_color2
 
 
+def test_tool_lines_and_turn_segmentation():
+    # tool lines carry the bright styling (gold name, cream summary) and a
+    # streamed turn separates reply text from its tool group with blanks,
+    # so the eye can chunk reply / tools / reply
+    import re
+    rt = mock_rt()
+    _orig_color = tui_mod.COLOR
+    _orig_stream = tui_mod.run_agent_stream
+
+    def _fake_stream(rt, history):
+        yield "text", "First part."
+        yield "tool_start", {"name": "get_time", "args": {}}
+        yield "tool_end", {"name": "get_time", "args": {}, "status": "done",
+                           "result": {"iso": "2026-01-01T00:00:00"}}
+        yield "text", "Second part."
+        yield "done", {"content": "Second part.", "history": history, "cancelled": False}
+
+    tui_mod.COLOR = True
+    tui_mod.run_agent_stream = _fake_stream
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            _res = tui_mod.run_agent_tui(rt, [{"role": "user", "content": "hi"}])
+    finally:
+        tui_mod.COLOR = _orig_color
+        tui_mod.run_agent_stream = _orig_stream
+    out = buf.getvalue()
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", out)
+    assert "\x1b[38;2;94;177;239m" in out         # sky-blue tool name (_fgh HERMES_ACCENT)
+    assert "▸ get_time" in plain and "✓ get_time" in plain
+    assert "First part.\n\n  ▸ get_time" in plain  # blank before the tool group
+    assert "\n\n▍ Second part." in plain           # blank before the reply resumes
+    assert _res["tools"] == 1 and _res["streamed"] is True
+
+
 def test_xml_stream_end_to_end():
     # end-to-end: an XML tool_call stream gets executed and fed back
     rt = mock_rt()
@@ -1817,6 +1853,79 @@ def test_xml_stream_end_to_end():
         assert _dn["content"] == "The answer is 42." and "tool_call" not in _dn["content"]
     finally:
         client_mod._open_provider_request = _orig_provider_open
+
+
+def _flush_test_run(_first_sse):
+    """Run one agent turn against a fake gateway whose first response is
+    _first_sse (a native tool call) and whose second is a plain answer."""
+    rt = mock_rt()
+    _orig = client_mod._open_provider_request
+    _ans_sse = (
+        'data: {"choices":[{"delta":{"content":"It is noon."}}]}\n\n'
+        'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+    )
+    _attempt = [0]
+
+    def _fake(req, timeout=180):
+        _attempt[0] += 1
+        return _FakeResp(_first_sse if _attempt[0] == 1 else _ans_sse)
+
+    client_mod._open_provider_request = _fake
+    try:
+        return list(pa.run_agent_stream(rt, [{"role": "user", "content": "time?"}]))
+    finally:
+        client_mod._open_provider_request = _orig
+
+
+def test_stream_tool_calls_flushed_on_done():
+    # a gateway that streams tool_call deltas and then just sends [DONE]
+    # (no finish_reason chunk) must still deliver the calls - dropping them
+    # used to end the turn mid-task as if the model had answered
+    _sse = (
+        'data: {"choices":[{"delta":{"content":"Checking the time."}}]}\n\n'
+        'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function",'
+        '"function":{"name":"get_time","arguments":"{}"}}]}}]}\n\n'
+        'data: [DONE]\n\n'
+    )
+    _evs = _flush_test_run(_sse)
+    _ts = [e for k, e in _evs if k == "tool_start"]
+    _dn = [e for k, e in _evs if k == "done"][0]
+    assert len(_ts) == 1 and _ts[0]["name"] == "get_time"
+    assert _dn["content"] == "It is noon."
+
+
+def test_stream_tool_calls_flushed_on_stop():
+    # same, but the gateway reports finish_reason "stop" alongside its
+    # tool calls instead of "tool_calls"
+    _sse = (
+        'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function",'
+        '"function":{"name":"get_time","arguments":"{}"}}]}}]}\n\n'
+        'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+    )
+    _evs = _flush_test_run(_sse)
+    _ts = [e for k, e in _evs if k == "tool_start"]
+    _dn = [e for k, e in _evs if k == "done"][0]
+    assert len(_ts) == 1 and _ts[0]["name"] == "get_time"
+    assert _dn["content"] == "It is noon."
+
+
+def test_stream_truncated_tool_call_dropped():
+    # a "length"-truncated call whose arguments never became valid JSON is
+    # dropped at flush time, never executed with mangled arguments
+    rt = mock_rt()
+    _orig = client_mod._open_provider_request
+    _sse = (
+        'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function",'
+        '"function":{"name":"get_time","arguments":"{\\"tz\\":"}}]}}]}\n\n'
+        'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\n'
+    )
+    client_mod._open_provider_request = lambda req, timeout=180: _FakeResp(_sse)
+    try:
+        _evs = list(client_mod.chat_completion_stream(
+            rt, [{"role": "user", "content": "x"}], rt.active_cfg, tools=[]))
+        assert all(tc is None for _c, tc in _evs)
+    finally:
+        client_mod._open_provider_request = _orig
 
 
 def test_spinner():
@@ -1976,6 +2085,68 @@ def test_stream_breaker():
         agent_mod.dispatch_tool = _orig_dispatch
         client_mod._open_provider_request = _orig_provider_open
     assert any("circuit_breaker" in ln for ln in pa.read_trace(rt, 50))
+
+
+def test_looks_unfinished():
+    f = agent_mod._looks_unfinished
+    assert f("I'll check the files first:")
+    assert f("Let me look at the code.")
+    assert f("The build passed. I'll update the docs next.")
+    assert f("Checking the files now...")
+    assert not f("Done - the file was updated and the tests pass.")
+    assert not f("Let me know if you need anything else.")
+    assert not f("Finished. The report is ready.")
+    assert not f("")
+
+
+def test_auto_continue_unfinished_reply():
+    # the model announces work but calls no tool: the loop nudges it
+    # (bounded) instead of ending the turn mid-task
+    rt = mock_rt()
+    _calls = [0]
+
+    def _fake_stream(rt, messages, config, tools=None):
+        _calls[0] += 1
+        if _calls[0] == 1:
+            yield "I'll check the time first:", None
+        elif _calls[0] == 2:
+            yield "", [{"id": "t1", "type": "function",
+                        "function": {"name": "get_time", "arguments": "{}"}}]
+        else:
+            yield "It is noon. Task complete.", None
+
+    _orig = agent_mod.chat_completion_stream
+    agent_mod.chat_completion_stream = _fake_stream
+    try:
+        _evs = list(pa.run_agent_stream(rt, [{"role": "user", "content": "do it"}]))
+        assert "notice" in [k for k, _e in _evs]
+        assert [e for k, e in _evs if k == "tool_start"][0]["name"] == "get_time"
+        _dn = [e for k, e in _evs if k == "done"][0]
+        assert _dn["content"] == "It is noon. Task complete."
+        assert any(m.get("content") == agent_mod._CONTINUE_NOTE for m in _dn["history"])
+    finally:
+        agent_mod.chat_completion_stream = _orig
+    assert any("auto_continue" in ln for ln in pa.read_trace(rt, 50))
+
+
+def test_auto_continue_capped():
+    # a model that only ever promises still finishes: the nudge is bounded
+    rt = mock_rt()
+    _calls = [0]
+
+    def _fake_stream(rt, messages, config, tools=None):
+        _calls[0] += 1
+        yield "I'll get right on it:", None
+
+    _orig = agent_mod.chat_completion_stream
+    agent_mod.chat_completion_stream = _fake_stream
+    try:
+        _evs = list(pa.run_agent_stream(rt, [{"role": "user", "content": "do it"}]))
+        _dn = [e for k, e in _evs if k == "done"][0]
+        assert _dn["content"] == "I'll get right on it:"
+        assert _calls[0] == 1 + agent_mod._MAX_AUTO_CONTINUE
+    finally:
+        agent_mod.chat_completion_stream = _orig
 
 
 def test_stream_timeout():
@@ -2440,6 +2611,45 @@ def test_line_reader_basic():
     os.write(fd, b"hi there\n")
     out += _pty_drain_until(fd, b"RESULT=", 5.0)
     assert b"RESULT='hi there'" in out, out[-500:]
+    try:
+        os.kill(pid, 15)
+    except OSError:
+        pass
+    try:
+        os.waitpid(pid, os.WNOHANG)
+    except OSError:
+        pass
+
+
+def test_line_reader_suggestions():
+    script = (
+        "import os\n"
+        "import sys\n"
+        "from alvaagent.scrollback import StreamTee, LineReader\n"
+        "os.write(1, b'READY\\n')\n"
+        "tee = StreamTee()\n"
+        "sys.stdout = tee\n"
+        "r = LineReader(tee, [], prompt='> ')\n"
+        "line = r.read_line()\n"
+        "os.write(1, b'RESULT=' + repr(line).encode() + b'\\n')\n"
+        "_polluted = any('show help' in ln for ln in tee.captured_lines())\n"
+        "os.write(1, b'POLLUTED=' + (b'1' if _polluted else b'0') + b'\\n')\n"
+    )
+    pid, fd = _pty_run(script)
+    out = _pty_drain_until(fd, b"READY", 8.0)
+    assert b"READY" in out, out[-500:]
+    assert _pty_wait_raw(fd, 8.0)
+    os.write(fd, b"/he")
+    out += _pty_drain_until(fd, b"show help", 5.0)
+    assert b"/help" in out and b"show help" in out, out[-800:]
+    os.write(fd, b"\t")
+    out += _pty_drain_until(fd, b"/help", 5.0)
+    os.write(fd, b"\n")
+    out += _pty_drain_until(fd, b"RESULT=", 5.0)
+    assert b"RESULT='/help'" in out, out[-800:]
+    out += _pty_drain_until(fd, b"POLLUTED=", 5.0)
+    # suggestion rows are drawn direct, never into the scrollback capture
+    assert b"POLLUTED=0" in out, out[-800:]
     try:
         os.kill(pid, 15)
     except OSError:
@@ -4193,6 +4403,18 @@ def test_chat_home_commands_help_and_completion():
     assert "/home" in help_output.getvalue()
 
 
+def test_slash_suggestions():
+    s = commands_mod.slash_suggestions
+    names = [n for n, _d in s("/s")]
+    assert "/sessions" in names and "/skin" in names and "/stop" in names
+    assert all(d for _n, d in s("/s"))            # every suggestion has a description
+    assert s("/help") == []                       # exact single match: already complete
+    assert [n for n, _d in s("/he")] == ["/help"]
+    assert s("chat") == []                        # no leading slash: not a command
+    assert len(s("/")) == len(commands_mod.SLASH_COMMAND_INFO)
+    assert commands_mod._SLASH_COMMANDS == [n for n, _d in commands_mod.SLASH_COMMAND_INFO]
+
+
 def test_task_home_chat_home_chat_cycle_40_column_pty():
     _mock_server()
     root = _notes_test_root({"private-note.md": "SYNTHETIC_PRIVATE_NOTE_CONTENT"})
@@ -4361,6 +4583,159 @@ def test_task_home_chat_home_chat_cycle_40_column_pty():
 
 
 # ---------------- bundled runner (plan Task 15 step 1) ---------------------
+
+def test_fullscreen_editor():
+    e = fs_mod.Editor(["/help", "hello"])
+    for ch in "/he":
+        e.feed(ch)
+    assert [n for n, _d in e.sugg] == ["/help"]
+    assert e.feed("tab") is None and e.buf == "/help"
+    assert e.feed("enter") == ("submit", "/help")
+    assert e.buf == ""
+    # several matches: Enter without moving submits what was typed
+    e2 = fs_mod.Editor([])
+    for ch in "/s":
+        e2.feed(ch)
+    assert e2.sugg_total > 1
+    assert e2.feed("enter") == ("submit", "/s")
+    # ...but after moving the highlight, Enter adopts the highlighted row
+    e3 = fs_mod.Editor([])
+    for ch in "/s":
+        e3.feed(ch)
+    e3.feed("down")
+    picked = e3.sugg[e3.sugg_sel][0]
+    assert e3.feed("enter") == ("submit", picked)
+    # history: up recalls, down returns to the draft
+    e4 = fs_mod.Editor(["first", "second"])
+    e4.feed("x")
+    e4.feed("up")
+    assert e4.buf == "second"
+    e4.feed("up")
+    assert e4.buf == "first"
+    e4.feed("down")
+    e4.feed("down")
+    assert e4.buf == "x"
+    # editing keys
+    e5 = fs_mod.Editor([])
+    for ch in "abc":
+        e5.feed(ch)
+    e5.feed("left")
+    e5.feed("backspace")
+    assert e5.buf == "ac" and e5.pos == 1
+    e5.feed("ctrl_u")
+    assert e5.buf == ""
+
+
+def test_fullscreen_transcript():
+    t = fs_mod.Transcript()
+    t.add_user("hello there")
+    t.feed_text("Checking now:")
+    t.tool_start("calculator", {"expression": "6*7"})
+    t.tool_end("calculator", "done", {"result": 42})
+    t.feed_text("The answer is 42.")
+    t.end_text()
+    rows = t.rows(40)
+    plain = ["".join(s for s, _st in spans) for spans, _bg in rows]
+    assert plain[0].startswith("▌ hello there") and rows[0][1] == "user"
+    assert "Checking now:" in plain
+    tool_rows = [p for p in plain if "calculator" in p]
+    assert len(tool_rows) == 1                    # one line per tool, updated in place
+    assert tool_rows[0].strip().startswith("✓ calculator → 42")
+    assert "The answer is 42." in plain
+    # blank separators between reply / tools / reply
+    i_tool = plain.index(tool_rows[0])
+    assert plain[i_tool - 1] == "" and plain[i_tool + 1] == ""
+    # captured classic output: user echo becomes a panel, the status bar
+    # is re-chipped with dots
+    t2 = fs_mod.Transcript()
+    t2.add_captured("● redo this")
+    t2.add_captured("  │default│default/mock│ctx 5%│1.0s│2 tool calls")
+    rows2 = t2.rows(60)
+    assert rows2[0][1] == "user"
+    plain2 = ["".join(s for s, _st in spans) for spans, _bg in rows2]
+    assert "default · default/mock · ctx 5% · 1.0s · 2 tool calls" in plain2
+    # XML think blocks never reach the transcript
+    t3 = fs_mod.Transcript()
+    t3.feed_text("a<think>secret</think>b")
+    t3.end_text()
+    plain3 = ["".join(s for s, _st in spans) for spans, _bg in t3.rows(40)]
+    assert "ab" in plain3 and not any("secret" in p for p in plain3)
+
+
+def test_fullscreen_permission_hook():
+    rt = mock_rt()
+    app = fs_mod._App(rt)
+    app._perm_keys.put("y")
+    assert app.on_permission("run command: ls /tmp") is True
+    assert "run command: ls /tmp" in rt.approved
+    app._perm_keys.put("a")
+    assert app.on_permission("run command: git commit -m x") is True
+    assert "run command: git commit" in rt.approved_keys
+    app._perm_keys.put("esc")
+    assert app.on_permission("write file: /etc/passwd") is False
+
+
+def test_fullscreen_unavailable_without_tty():
+    # the test process has no tty on stdout: run_app must decline so the
+    # classic REPL can take over
+    assert fs_mod.run_app(mock_rt()) is False
+
+
+def test_fullscreen_pty():
+    _mock_server()
+    data_dir = tempfile.mkdtemp(prefix="alva_fs_pty_data_")
+    _TMP_DIRS.append(data_dir)
+    rt = mock_rt(data_dir)
+    pa.save_state(rt)
+    cwd = tempfile.mkdtemp(prefix="alva_fs_pty_cwd_")
+    _TMP_DIRS.append(cwd)
+    script = (
+        "import os, sys\n"
+        "sys.path.insert(0, %r)\n" % ROOT +
+        "os.environ['ALVA_DATA_DIR'] = %r\n" % data_dir +
+        "os.environ['TERM'] = 'xterm-256color'\n"
+        "os.environ.pop('ALVA_UI', None)\n"
+        "os.environ.pop('NO_COLOR', None)\n"
+        "import fcntl, struct, termios\n"
+        "fcntl.ioctl(1, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 45, 0, 0))\n"
+        "os.chdir(%r)\n" % cwd +
+        "from alvaagent.repl import main\n"
+        "main()\n"
+    )
+    pid, fd = _pty_run(script)
+    out = b""
+    try:
+        out += _pty_drain_until(fd, b"ctrl+c", 15.0)  # footer: last row drawn
+        assert b"Task home" in out and b"ALVAAGENT" in out, out[-800:]
+        assert b"HOME" in out  # input-box mode line
+        os.write(fd, b"/he")
+        out += _pty_drain_until(fd, b"show help", 8.0)
+        assert b"/help" in out and b"show help" in out, out[-800:]
+        os.write(fd, b"\t\n")
+        out += _pty_drain_until(fd, b"commands:", 8.0)
+        assert b"/chat" in out, out[-800:]      # the help listing rendered
+        os.write(fd, b"/chat\n")
+        out += _pty_drain_until(fd, b"Conversation", 8.0)
+        assert b"Conversation" in out, out[-800:]
+        os.write(fd, b"hello [plain]\n")
+        out += _pty_drain_until(fd, b"PLAIN_OK this is a direct answer", 15.0)
+        assert b"PLAIN_OK this is a direct answer" in out, out[-800:]
+        os.write(fd, b"please run the tools\n")
+        out += _pty_drain_until(fd, b"AGENT_LOOP_OK", 30.0)
+        assert b"AGENT_LOOP_OK" in out, out[-1200:]
+        assert b"calculator" in out, out[-1200:]
+        os.write(fd, b"/exit\n")
+        _pty_drain_until(fd, b"\x1b[?1049l", 8.0)
+    finally:
+        try:
+            os.kill(pid, 15)
+        except OSError:
+            pass
+        try:
+            os.waitpid(pid, os.WNOHANG)
+        except OSError:
+            pass
+
 
 def _run_all():
     tests = sorted(n for n in globals().keys() if n.startswith("test_") and callable(globals()[n]))

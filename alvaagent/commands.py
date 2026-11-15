@@ -385,13 +385,61 @@ def cmd_models(rt):
     p_ok("saved [OK]")
 
 
-_SLASH_COMMANDS = [
-    "/help", "/chat", "/home", "/config", "/provider", "/models", "/test", "/skin",
-    "/sessions", "/session", "/new", "/clear", "/context", "/compress",
-    "/tools", "/trace", "/todos", "/todo", "/memory", "/skills", "/skill",
-    "/install_skill", "/feedback", "/reflect", "/self-test", "/improve",
-    "/multi", "/export", "/scroll", "/redo", "/notes", "/stop", "/exit", "/quit",
+# (name, one-line description) for every slash command. _SLASH_COMMANDS is
+# derived from this table so the readline completer, the LineReader's live
+# suggestion list, and /help can never drift apart on the command set.
+SLASH_COMMAND_INFO = [
+    ("/help", "show help"),
+    ("/chat", "open the current conversation"),
+    ("/home", "return to task home"),
+    ("/config", "edit the active provider"),
+    ("/provider", "list profiles or switch provider"),
+    ("/models", "fetch + pick a model"),
+    ("/test", "test the provider connection"),
+    ("/skin", "list / switch the UI skin"),
+    ("/sessions", "list saved sessions"),
+    ("/session", "switch to (or create) a session"),
+    ("/new", "start a fresh session"),
+    ("/clear", "wipe the current conversation"),
+    ("/context", "context meter + settings"),
+    ("/compress", "summarize older messages to free context"),
+    ("/tools", "list the agent's tools / switch tool mode"),
+    ("/trace", "show the last agent-trace lines"),
+    ("/todos", "show the to-do list"),
+    ("/todo", "add a task"),
+    ("/memory", "show saved memory facts"),
+    ("/skills", "list saved skills"),
+    ("/skill", "delete a skill / list categories"),
+    ("/install_skill", "install a skill from a URL or .md file"),
+    ("/feedback", "record feedback on the last response"),
+    ("/reflect", "review feedback + improvements"),
+    ("/self-test", "run the harness self-test suite"),
+    ("/improve", "manage self-improvement areas"),
+    ("/multi", "multi-line input"),
+    ("/export", "save the conversation as a text file"),
+    ("/scroll", "browse the conversation with a pager"),
+    ("/redo", "re-run the last request"),
+    ("/notes", "summarize selected notes files"),
+    ("/stop", "cancel the running request"),
+    ("/exit", "leave the agent"),
+    ("/quit", "leave the agent"),
 ]
+
+_SLASH_COMMANDS = [name for name, _desc in SLASH_COMMAND_INFO]
+
+
+def slash_suggestions(prefix):
+    """All (name, description) pairs whose name starts with prefix.
+
+    Powers the LineReader's live suggestion list while a slash command is
+    being typed. An exact single match is NOT a suggestion (the command is
+    already fully typed), so it returns an empty list for it.
+    """
+    p = (prefix or "").lower()
+    out = [(n, d) for n, d in SLASH_COMMAND_INFO if n.startswith(p)]
+    if len(out) == 1 and out[0][0] == p:
+        return []
+    return out
 
 
 def cmd_skin(rt, rest):

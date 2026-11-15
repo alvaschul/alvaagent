@@ -132,11 +132,12 @@ def p_warn(s):
 
 
 # ---------------- Hermes-style display (clean minimal chat) ----------------
-# User turns are a compact gold '●' bullet; tool calls are small indented dim
-# lines ('  ▸ name (args)' / '  ✓ name → summary'); agent replies stream with a
-# thin bronze left accent bar ('▍ ') and NO box. The only full-width Rich Panel
-# left is the startup banner. Hermes' palette is fixed (gold bullet, bronze bar,
-# cream text) so the chat reads the same regardless of the /skin palette.
+# User turns are a compact blue '●' bullet; tool calls are small indented
+# lines ('  ▸ name (args)' / '  ✓ name → summary'); agent replies stream with
+# a thin blue left accent bar ('▍ ') and NO box. The only full-width Rich
+# Panel left is the startup banner. The chat palette is fixed (blue night
+# theme, Alva's preference) so the chat reads the same regardless of the
+# /skin palette.
 
 
 def _term_width():
@@ -146,12 +147,12 @@ def _term_width():
         return 80
 
 
-HERMES_ACCENT = "#FFD700"   # gold   - user bullet / banner title
-HERMES_BORDER = "#CD7F32"   # bronze - agent reply border (Hermes response_border)
-HERMES_TEXT   = "#FFF8DC"   # cream  - agent text
-HERMES_DIM    = "#8B8682"   # session border / chips / tool dividers
-HERMES_OK     = "#8FBC8F"
-HERMES_ERR    = "#CD5C5C"
+HERMES_ACCENT = "#5EB1EF"   # sky blue  - user bullet / tool names
+HERMES_BORDER = "#3D7BD6"   # steel blue - agent reply border
+HERMES_TEXT   = "#E8F1FC"   # ice       - agent text / summaries
+HERMES_DIM    = "#7C8DA6"   # slate     - args / chips / timestamps
+HERMES_OK     = "#43C6AC"   # blue-teal - success marks
+HERMES_ERR    = "#E06C75"   # soft red  - error marks (kept distinct)
 
 
 def _hrgb(h):
@@ -210,7 +211,7 @@ def _tool_line(label, color):
 
 
 def print_user_turn(text, show_ts=False):
-    """Compact user scrollback: gold '●' bullet + bold text, no rule."""
+    """Compact user scrollback: blue '●' bullet + bold text, no rule."""
     print()
     ts = (" " + datetime.datetime.now().strftime("%H:%M")) if show_ts else ""
     for i, line in enumerate(text.split("\n")):
@@ -690,14 +691,22 @@ class Spinner:
 
 
 def tool_open(rt, name, args):
-    """Compact tool line: '  ▸ name (args)' - dim, no full-width rule."""
+    """Tool line: '  ▸ name (args)' - bold blue name, slate args, so a call
+    stands out from the reply text and its own result line."""
     a = fmt_args(args)
     label = "▸ " + name + ((" (" + a + ")") if a else "")
-    _tool_line(label, HERMES_DIM)
+    fitted = _fit_line(label, _term_width() - 2)
+    head = "▸ " + name
+    if COLOR and fitted.startswith(head):
+        print("  " + _fgh(HERMES_ACCENT) + C.BOLD + head + _rsth()
+              + _fgh(HERMES_DIM) + fitted[len(head):] + _rsth())
+    else:
+        _tool_line(label, HERMES_DIM)
 
 
 def tool_close(rt, name, status, result):
-    """Close line of a tool block: '  ✓ name → summary'."""
+    """Close line of a tool block: '  ✓ name → summary' - bold teal/red
+    mark + name, slate arrow, ice summary (readable at a glance)."""
     mark = ("✓ " if status == "done" else "✗ ")
     label = mark + name
     if result is not None:
@@ -705,7 +714,18 @@ def tool_close(rt, name, status, result):
         s = " ".join(s.split())   # collapse runs of whitespace onto one line
         if s:
             label += " → " + s
-    _tool_line(label, HERMES_OK if status == "done" else HERMES_ERR)
+    fitted = _fit_line(label, _term_width() - 2)
+    head = mark + name
+    tone = HERMES_OK if status == "done" else HERMES_ERR
+    if COLOR and fitted.startswith(head) and " → " in fitted:
+        print("  " + _fgh(tone) + C.BOLD + head + _rsth()
+              + _fgh(HERMES_DIM) + " → " + _rsth()
+              + _fgh(HERMES_TEXT) + fitted[len(head) + 3:] + _rsth())
+    elif COLOR and fitted.startswith(head):
+        print("  " + _fgh(tone) + C.BOLD + head + _rsth()
+              + _fgh(HERMES_DIM) + fitted[len(head):] + _rsth())
+    else:
+        _tool_line(label, tone)
 
 
 def on_tool(rt, tool_id, name, args, result, status):
@@ -734,29 +754,58 @@ def run_agent_tui(rt, history):
     sp.start()
     content_parts = []
     tool_count = 0
-    writer = AgentWriter(CUR_SKIN, CUR_SKIN["agent"])
+    # One AgentWriter per text segment: a segment is closed when tools (or
+    # an auto-continue notice) interrupt it, and blank lines separate text
+    # from tool groups, so a turn reads as reply / tools / reply instead of
+    # one interleaved stream.
+    writer = None
+    gap = False   # a tool group just ended: blank line before more text
     t0 = time.monotonic()
+
+    def _writer():
+        nonlocal writer, gap
+        if writer is None:
+            if gap:
+                print()
+                gap = False
+            writer = AgentWriter(CUR_SKIN, CUR_SKIN["agent"])
+        return writer
+
+    def _close_writer():
+        nonlocal writer
+        if writer is not None:
+            writer.close()
+            writer = None
+
     try:
         for evt_type, evt_data in run_agent_stream(rt, history):
             if evt_type == "text":
                 sp.disable()   # kill the spinner BEFORE text lands (no \r collision)
                 content_parts.append(evt_data)
-                writer.feed(evt_data)
+                _writer().feed(evt_data)
             elif evt_type == "tool_start":
                 sp.disable()
                 tool_count += 1
+                if writer is not None:
+                    _close_writer()
+                    print()   # blank line between the reply and its tools
                 tool_open(rt, evt_data["name"], evt_data["args"])
             elif evt_type == "tool_end":
                 tool_close(rt, evt_data["name"], evt_data["status"], evt_data["result"])
+                gap = True
+            elif evt_type == "notice":
+                _close_writer()
+                p_info(evt_data)
+                gap = True
             elif evt_type == "done":
-                writer.close()
+                _close_writer()
                 res = dict(evt_data)
                 res["tools"] = tool_count
                 res["elapsed"] = time.monotonic() - t0
                 res["streamed"] = bool(content_parts)
                 return res
     finally:
-        writer.close()
+        _close_writer()
         sp.stop()
         rt.spinner = None
     return {"content": "".join(content_parts), "history": history, "cancelled": False,

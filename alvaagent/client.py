@@ -301,6 +301,36 @@ def chat_completion_stream(rt, messages, config, tools=None):
     raw_parts = []          # full raw response body, for the plain-JSON fallback
     saw_sse = False         # True once a real "data:" SSE line is processed
     tool_calls_acc = {}
+    _flushed = [False]
+
+    def _flush_tool_calls():
+        """Yield the accumulated streamed tool calls, exactly once.
+
+        Gateways end streams inconsistently: some send finish_reason
+        "tool_calls", others just send [DONE], report "stop", or close the
+        socket. The accumulated calls must be delivered on EVERY end path -
+        dropping them makes the agent loop treat the turn as a finished
+        answer and stop mid-task. A call whose argument string never became
+        valid JSON (a "length"-truncated stream) is dropped instead of
+        being executed with mangled arguments.
+        """
+        if _flushed[0] or not tool_calls_acc:
+            return
+        _flushed[0] = True
+        tc_list = []
+        for idx in sorted(tool_calls_acc):
+            acc = tool_calls_acc[idx]
+            args = acc["function"].get("arguments") or ""
+            if args.strip():
+                try:
+                    json.loads(args)
+                except ValueError:
+                    continue
+            tc_list.append({"id": acc["id"], "type": "function",
+                            "function": acc["function"]})
+        if tc_list:
+            yield "", tc_list
+
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
     last_byte_at = time.monotonic()
     while True:
@@ -343,6 +373,7 @@ def chat_completion_stream(rt, messages, config, tools=None):
                 saw_sse = True
                 data_str = line[6:]
                 if data_str.strip() == "[DONE]":
+                    yield from _flush_tool_calls()
                     return
                 try:
                     data = json.loads(data_str)
@@ -375,17 +406,8 @@ def chat_completion_stream(rt, messages, config, tools=None):
                     if fn.get("arguments"):
                         acc["function"]["arguments"] += fn["arguments"]
                 finish = choices[0].get("finish_reason")
-                if finish == "tool_calls":
-                    tc_list = []
-                    for idx in sorted(tool_calls_acc):
-                        tc_list.append({"id": tool_calls_acc[idx]["id"],
-                                        "type": "function",
-                                        "function": tool_calls_acc[idx]["function"]})
-                    yield "", tc_list
-                    return
-                if finish == "stop":
-                    return
-                if finish == "length":
+                if finish in ("tool_calls", "stop", "length"):
+                    yield from _flush_tool_calls()
                     return
     # Fallback: some gateways/proxies ignore "stream": true and answer with a
     # plain JSON completion instead of SSE lines (minified or pretty-printed).
@@ -394,7 +416,10 @@ def chat_completion_stream(rt, messages, config, tools=None):
     # decoder can't be flushed with a str, and the line loop above drains
     # pretty-printed JSON, so `buffer` alone would be empty and the reply would
     # be silently lost.)
-    if not saw_sse and not tool_calls_acc:
+    if tool_calls_acc:
+        # the socket closed without [DONE] or a finish_reason chunk
+        yield from _flush_tool_calls()
+    elif not saw_sse:
         body = b"".join(raw_parts).decode("utf-8", errors="replace").strip()
         if body:
             try:

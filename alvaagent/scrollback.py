@@ -112,9 +112,13 @@ def is_wheel_down(ev):
 
 
 import math
+import re
 import shutil
 
-from alvaagent.commands import render_conversation
+from alvaagent.commands import render_conversation, slash_suggestions
+
+_ANSI_STRIP_RE = re.compile(r"\x1b\[[0-9;]*m")
+_SUGG_MAX = 6
 
 
 def wrap_to(text, width):
@@ -221,6 +225,12 @@ class LineReader:
             self._columns = shutil.get_terminal_size().columns
         except Exception:
             self._columns = 80
+        # slash-command suggestion state (rows drawn under the prompt)
+        self._sugg = []        # [(name, desc)] currently shown (capped)
+        self._sugg_total = 0   # matches before the cap
+        self._sugg_sel = 0     # highlighted row
+        self._sugg_rows = 0    # rows physically drawn right now
+        self._prompt_vis = len(_ANSI_STRIP_RE.sub("", prompt))
 
     def on_scroll(self, handler):
         self._scroll_handler = handler
@@ -234,6 +244,79 @@ class LineReader:
 
     def _redraw(self, buf):
         self._emit("\r\x1b[K" + self._prompt + buf)
+
+    # ---- slash-command suggestions ----
+    # While a command name is being typed, matching commands + one-line
+    # descriptions are listed under the prompt (Tab completes the
+    # highlighted one, Up/Down move the highlight, Enter adopts a single
+    # unambiguous match). Rows are drawn with write_direct, never through
+    # the tee, so they stay out of the captured scrollback.
+
+    def _sugg_for(self, buf):
+        """(shown, total) for buf; ([], 0) when suggestions don't apply."""
+        if not buf.startswith("/") or " " in buf:
+            return [], 0
+        try:
+            matches = slash_suggestions(buf.lower())
+        except Exception:
+            return [], 0
+        return matches[:_SUGG_MAX], len(matches)
+
+    def _sugg_row_text(self, i, name, desc):
+        mark = "› " if i == self._sugg_sel else "  "
+        text = "%s%-15s %s" % (mark, name, desc)
+        if len(text) > self._columns - 1:
+            text = text[:max(self._columns - 2, 0)] + "…"
+        if i == self._sugg_sel:
+            return "\x1b[1m" + text + "\x1b[0m"
+        return "\x1b[2m" + text + "\x1b[0m"
+
+    def _draw_suggestions(self, buf):
+        """Draw the rows under the prompt, cursor back at the input end."""
+        rows = [self._sugg_row_text(i, n, d)
+                for i, (n, d) in enumerate(self._sugg)]
+        if self._sugg_total > len(self._sugg):
+            rows.append("\x1b[2m  … %d more - keep typing\x1b[0m"
+                        % (self._sugg_total - len(self._sugg)))
+        if not rows:
+            self._sugg_rows = 0
+            return
+        out = "".join("\r\n\x1b[K" + r for r in rows)
+        out += "\x1b[%dA" % len(rows)
+        out += "\r\x1b[%dC" % (self._prompt_vis + len(buf))
+        self._tee.write_direct(out)
+        self._sugg_rows = len(rows)
+
+    def _clear_suggestions(self, buf=None):
+        """Erase the drawn rows; the cursor ends on the prompt line, at
+        the end of buf's input when buf is given (so an echo can follow)."""
+        if not self._sugg_rows:
+            return
+        rows, self._sugg_rows = self._sugg_rows, 0
+        out = "".join("\r\n\x1b[K" for _ in range(rows))
+        out += "\x1b[%dA" % rows
+        if buf is not None:
+            out += "\r\x1b[%dC" % (self._prompt_vis + len(buf))
+        self._tee.write_direct(out)
+
+    def _after_edit(self, buf):
+        """Refresh suggestions after any buffer change, leaving the screen
+        consistent: prompt line redrawn, rows drawn or erased."""
+        shown, total = self._sugg_for(buf)
+        if self._sugg_rows:
+            self._clear_suggestions()
+        if shown:
+            if self._sugg_sel >= len(shown):
+                self._sugg_sel = 0
+            self._sugg = shown
+            self._sugg_total = total
+            self._redraw(buf)
+            self._draw_suggestions(buf)
+        else:
+            self._sugg = []
+            self._sugg_total = 0
+            self._sugg_sel = 0
+            self._redraw(buf)
 
     def _push_history(self, line):
         self._hist.insert(0, line)
@@ -302,6 +385,11 @@ class LineReader:
                 if not b:
                     continue
                 if b == b"\r" or b == b"\n":
+                    # Enter adopts the suggestion when it is unambiguous
+                    # (a single match) or the user moved the highlight.
+                    if self._sugg and (self._sugg_total == 1 or self._sugg_sel != 0):
+                        buf = self._sugg[self._sugg_sel][0]
+                    self._clear_suggestions()
                     self._emit("\r\n")
                     if buf:
                         self._push_history(buf)
@@ -311,6 +399,7 @@ class LineReader:
                 if b == b"\x04":
                     if not buf:
                         raise EOFError
+                    self._clear_suggestions()
                     self._emit("\r\n")
                     if buf:
                         self._push_history(buf)
@@ -318,50 +407,83 @@ class LineReader:
                 if b == b"\x7f" or b == b"\x08":
                     if buf:
                         buf = buf[:-1]
-                        self._redraw(buf)
+                        self._after_edit(buf)
                     continue
                 if b == b"\x0c":
-                    self._redraw(buf)
+                    self._after_edit(buf)
                     continue
                 if b == b"\t":
-                    if buf.startswith("/"):
+                    if self._sugg:
+                        buf = self._sugg[self._sugg_sel][0]
+                        self._sugg_sel = 0
+                        self._after_edit(buf)
+                    elif buf.startswith("/"):
                         m = _complete(buf, 0)
                         if m and m != buf:
                             buf = m
-                            self._redraw(buf)
+                            self._after_edit(buf)
                     continue
                 if b == b"\x1b":
                     seq = self._collect_escape()
                     if seq is None:
                         continue
                     if seq == b"\x1b[A":
-                        if self._hist_i < len(self._hist) - 1:
+                        if self._sugg:
+                            self._sugg_sel = (self._sugg_sel - 1) % len(self._sugg)
+                            self._draw_suggestions(buf)
+                        elif self._hist_i < len(self._hist) - 1:
                             if self._hist_i == -1:
                                 self._draft = buf
                             self._hist_i += 1
                             buf = self._hist[self._hist_i]
-                            self._redraw(buf)
+                            self._after_edit(buf)
                     elif seq == b"\x1b[B":
-                        if self._hist_i >= 0:
+                        if self._sugg:
+                            self._sugg_sel = (self._sugg_sel + 1) % len(self._sugg)
+                            self._draw_suggestions(buf)
+                        elif self._hist_i >= 0:
                             self._hist_i -= 1
                             buf = self._draft if self._hist_i == -1 else self._hist[self._hist_i]
-                            self._redraw(buf)
+                            self._after_edit(buf)
                     else:
                         ev = parse_mouse(seq)
                         if ev is not None and self._scroll_handler is not None:
                             self._handle_mouse(ev)
-                            # restore() replays only completed lines; the prompt
-                            # is a partial line, so redraw it here.
-                            self._redraw(buf)
+                            # restore() replays only completed lines and wipes
+                            # the suggestion rows; redraw both from scratch.
+                            self._sugg_rows = 0
+                            self._after_edit(buf)
                     continue
                 try:
                     s = b.decode("utf-8")
                 except UnicodeDecodeError:
                     s = b.decode("utf-8", "replace")
                 if s.isprintable():
-                    buf += s
-                    self._emit(s)
+                    # Echo the char (never a full prompt redraw - that would
+                    # re-emit the prompt text on every keystroke); suggestion
+                    # rows are refreshed around the echo.
+                    old = buf
+                    buf = buf + s
+                    shown, total = self._sugg_for(buf)
+                    if self._sugg_rows:
+                        self._clear_suggestions(old)
+                    if shown:
+                        if self._sugg_sel >= len(shown):
+                            self._sugg_sel = 0
+                        self._sugg = shown
+                        self._sugg_total = total
+                        self._emit(s)
+                        self._draw_suggestions(buf)
+                    else:
+                        self._sugg = []
+                        self._sugg_total = 0
+                        self._sugg_sel = 0
+                        self._emit(s)
         finally:
+            try:
+                self._clear_suggestions()
+            except Exception:
+                pass
             self._emit(MOUSE_DISABLE)
             leave_raw(0, raw)
 

@@ -17,6 +17,8 @@ class Runtime:
     cancel: threading.Event = field(default_factory=threading.Event)
     on_permission: Optional[Callable] = None
     on_tool: Optional[Callable] = None
+    ui_home: Optional[Callable] = None      # embedding UI: show the home view
+    ui_run_turn: Optional[Callable] = None  # embedding UI: agent-turn renderer
     spinner: object = None
     skin: str = "midnight"
     session: str = "default"
