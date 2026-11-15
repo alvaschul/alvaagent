@@ -22,6 +22,7 @@ scrollback UI.
 """
 import os
 import queue
+import os
 import re
 import sys
 import threading
@@ -116,6 +117,117 @@ def _wrap_text(text, width):
                 out.append(line)
                 line = word
         out.append(line)
+    return out
+
+
+_MD_HEADING = re.compile(r"^#{1,6}\s+(.*)$")
+_MD_QUOTE = re.compile(r"^>\s?(.*)$")
+_MD_BULLET = re.compile(r"^(\s*)([-*+]|\d{1,3}[.)])(\s+)(.*)$")
+
+
+def _md_inline(text, base="text", strong="bold"):
+    """Split one source line into (text, style) spans: **bold** becomes
+    bold spans and `code` becomes accent spans, markers removed.
+    Unmatched markers stay literal (a half-streamed reply just renders
+    plain until the closing marker arrives)."""
+    spans = []
+    buf = ""
+    i = 0
+    while i < len(text):
+        if text.startswith("**", i):
+            j = text.find("**", i + 2)
+            if j > i + 2:
+                if buf:
+                    spans.append((buf, base))
+                    buf = ""
+                spans.append((text[i + 2:j], strong))
+                i = j + 2
+                continue
+        if text[i] == "`":
+            j = text.find("`", i + 1)
+            if j > i + 1:
+                if buf:
+                    spans.append((buf, base))
+                    buf = ""
+                spans.append((text[i + 1:j], "accent"))
+                i = j + 1
+                continue
+        buf += text[i]
+        i += 1
+    if buf:
+        spans.append((buf, base))
+    return spans or [("", base)]
+
+
+def _md_spans(text):
+    """Markdown-lite rendering of a reply: one span list per source
+    line. Headings render bold without the #'s, quotes dim, list
+    markers dim with the item text parsed inline."""
+    out = []
+    for raw in text.split("\n"):
+        m = _MD_HEADING.match(raw)
+        if m:
+            out.append(_md_inline(m.group(1), base="bold", strong="bold"))
+            continue
+        m = _MD_QUOTE.match(raw)
+        if m:
+            out.append(_md_inline(m.group(1), base="dim", strong="bold"))
+            continue
+        m = _MD_BULLET.match(raw)
+        if m:
+            head = m.group(1) + m.group(2) + " "
+            out.append([(head, "dim")] + _md_inline(m.group(4)))
+            continue
+        out.append(_md_inline(raw))
+    return out
+
+
+def _wrap_spans(spans, width):
+    """Word-wrap styled spans to `width` cells (same greedy rules and
+    hard-splitting as _wrap_text). Returns a list of span lists."""
+    if width <= 0:
+        return [spans]
+    chars = [(ch, st) for text, st in spans for ch in text]
+    lines = []
+    line = []
+    word = []
+
+    def flush_word():
+        nonlocal line, word
+        if not word:
+            return
+        while len(word) > width:
+            if line:
+                lines.append(line)
+                line = []
+            lines.append(word[:width])
+            word = word[width:]
+        if not line:
+            line = list(word)
+        elif len(line) + 1 + len(word) <= width:
+            line = line + [(" ", word[0][1])] + word
+        else:
+            lines.append(line)
+            line = list(word)
+        word = []
+
+    for ch, st in chars:
+        if ch == " ":
+            flush_word()
+        else:
+            word.append((ch, st))
+    flush_word()
+    if line or not lines:
+        lines.append(line)
+    out = []
+    for ln in lines:
+        merged = []
+        for ch, st in ln:
+            if merged and merged[-1][1] == st:
+                merged[-1] = (merged[-1][0] + ch, st)
+            else:
+                merged.append((ch, st))
+        out.append(merged)
     return out
 
 
@@ -267,8 +379,9 @@ class Transcript:
                 for ln in _wrap_text(item["text"], max(width - 2, 1)):
                     rows.append(([("  " + ln, item["style"])], None))
             elif kind == "text":
-                for ln in _wrap_text(item["text"], width):
-                    rows.append(([(ln, "text")], None))
+                for line_spans in _md_spans(item["text"]):
+                    for wrapped in _wrap_spans(line_spans, width):
+                        rows.append((wrapped, None))
             else:  # line
                 for ln in _wrap_text(item["text"], width):
                     rows.append(([(ln, item["style"])], None))
@@ -768,12 +881,43 @@ class _App:
             return None
         return None
 
+    def _apply_resize(self, win):
+        """Adopt the terminal's real size after a resize. Reading
+        getmaxyx alone is not enough: it can keep reporting the
+        pre-resize size (notably on Termux, where showing/hiding the
+        keyboard resizes the terminal), leaving the app drawing its
+        box and footer at the old position — or off-screen entirely.
+        resizeterm + a full clear forces curses onto the real grid.
+
+        The resizeterm call must be guarded: on some terminals (tmux)
+        resizeterm queues a fresh KEY_RESIZE, so answering every
+        KEY_RESIZE with resizeterm loops forever and starves input.
+        When the window already matches the terminal, a plain redraw
+        is all a resize event needs."""
+        try:
+            size = os.get_terminal_size(1)
+        except Exception:
+            size = None
+        if size is not None:
+            if (size.lines, size.columns) == win.getmaxyx():
+                self.dirty = True
+                return
+            try:
+                curses.resizeterm(size.lines, size.columns)
+            except Exception:
+                pass
+        try:
+            win.clear()
+        except curses.error:
+            pass
+        self.dirty = True
+
     def _on_key(self, win, ch):
         token = self._key_token(win, ch)
         if token is None:
             return
         if token == "resize":
-            self.dirty = True
+            self._apply_resize(win)
             return
         if self.perm is not None:
             mapping = {"up": "up", "down": "down", "enter": "enter",
@@ -1058,11 +1202,23 @@ class _App:
         self.attrs = _init_palette()
         win.timeout(40)
         last_busy_tick = time.monotonic()
+        last_size_check = time.monotonic()
         while not self.quit:
             if self._endwin_line is not None:
                 line, self._endwin_line = self._endwin_line, None
                 self._do_endwin(win, line)
             self._drain()
+            if time.monotonic() - last_size_check > 0.4:
+                # a resize can be missed while a turn or an endwin
+                # command holds the terminal — self-heal when the
+                # window size and the terminal size disagree
+                last_size_check = time.monotonic()
+                try:
+                    size = os.get_terminal_size(1)
+                    if (size.lines, size.columns) != win.getmaxyx():
+                        self._apply_resize(win)
+                except Exception:
+                    pass
             try:
                 ch = win.get_wch()
             except curses.error:

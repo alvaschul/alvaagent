@@ -4662,6 +4662,33 @@ def test_fullscreen_transcript():
     assert "ab" in plain3 and not any("secret" in p for p in plain3)
 
 
+def test_fullscreen_markdown():
+    t = fs_mod.Transcript()
+    t.feed_text("## Plan for **today**\n"
+                "- **Biggest win:** the `downloads` folder\n"
+                "- plain item\n"
+                "Some **bold** and `code` inline.")
+    t.end_text()
+    rows = t.rows(45)
+    plain = ["".join(s for s, _st in spans) for spans, _bg in rows]
+    assert "Plan for today" in plain
+    assert not any("**" in p or "##" in p or "`" in p for p in plain), plain
+    head = rows[plain.index("Plan for today")][0]
+    assert head and all(st == "bold" for s, st in head if s.strip())
+    bullet = [p for p in plain if "Biggest win" in p][0]
+    bspans = rows[plain.index(bullet)][0]
+    assert any("Biggest win:" in frag and st == "bold"
+               for frag, st in bspans)
+    assert any("downloads" in frag and st == "accent"
+               for frag, st in bspans)
+    # an unmatched marker (still streaming) stays literal, never crashes
+    t2 = fs_mod.Transcript()
+    t2.feed_text("half **bold")
+    t2.end_text()
+    plain2 = ["".join(s for s, _st in spans) for spans, _bg in t2.rows(45)]
+    assert "half **bold" in plain2
+
+
 def test_fullscreen_home_reshow_replaces():
     # plain text sent from home: the classic flow prints the notice and
     # re-shows home — the transcript must end with ONE home screen
@@ -4746,6 +4773,17 @@ def test_fullscreen_pty():
         out += _pty_drain_until(fd, b"AGENT_LOOP_OK", 30.0)
         assert b"AGENT_LOOP_OK" in out, out[-1200:]
         assert b"calculator" in out, out[-1200:]
+        # terminal resizes (the phone keyboard showing/hiding) must not
+        # wedge the layout: grow, shrink, restore — the app keeps
+        # answering and still exits cleanly
+        import fcntl, struct, termios
+        for rows_n in (50, 14, 24):
+            fcntl.ioctl(fd, termios.TIOCSWINSZ,
+                        struct.pack("HHHH", rows_n, 45, 0, 0))
+            _pty_drain(fd, 0.6)
+        os.write(fd, b"hello [plain]\n")
+        out += _pty_drain_until(fd, b"PLAIN_OK", 15.0)
+        assert out.count(b"PLAIN_OK") >= 2, out[-1200:]
         os.write(fd, b"/exit\n")
         _pty_drain_until(fd, b"\x1b[?1049l", 8.0)
     finally:
