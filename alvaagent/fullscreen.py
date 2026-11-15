@@ -153,6 +153,17 @@ class Transcript:
     def add_home(self):
         self._text_item = None
         self._captured_user = False
+        # Re-showing home (e.g. plain text sent from home, which the
+        # classic flow answers by re-printing the banner) must not stack
+        # a second identical composition under the first: when the
+        # latest home screen is still the tail screen — only info lines
+        # after it — the fresh one replaces it. A home screen with real
+        # conversation after it stays as scrollback.
+        for i in range(len(self.items) - 1, -1, -1):
+            if self.items[i]["kind"] == "home":
+                if all(it["kind"] == "line" for it in self.items[i + 1:]):
+                    del self.items[i]
+                break
         return self._add({"kind": "home"})
 
     def add_user(self, text):

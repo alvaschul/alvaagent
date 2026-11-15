@@ -4662,6 +4662,28 @@ def test_fullscreen_transcript():
     assert "ab" in plain3 and not any("secret" in p for p in plain3)
 
 
+def test_fullscreen_home_reshow_replaces():
+    # plain text sent from home: the classic flow prints the notice and
+    # re-shows home — the transcript must end with ONE home screen
+    t = fs_mod.Transcript()
+    t.add_home()
+    t.add_captured("Text is not sent from home; choose /notes or /chat")
+    t.add_home()
+    homes = [it for it in t.items if it["kind"] == "home"]
+    assert len(homes) == 1 and t.items[-1]["kind"] == "home"
+    assert t.items[0]["kind"] == "line"      # the notice survives, above it
+    # a second re-show replaces again, never stacks
+    t.add_home()
+    homes = [it for it in t.items if it["kind"] == "home"]
+    assert len(homes) == 1
+    # but a home screen with a real conversation after it is scrollback:
+    # going home again keeps both
+    t.add_user("hi")
+    t.add_home()
+    homes = [it for it in t.items if it["kind"] == "home"]
+    assert len(homes) == 2 and t.items[-1]["kind"] == "home"
+
+
 def test_fullscreen_permission_hook():
     rt = mock_rt()
     app = fs_mod._App(rt)
